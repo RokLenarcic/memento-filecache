@@ -7,7 +7,11 @@
   ::cache)
 
 (def db
-  "Datalevin KV connection. It can be a KV object, an IDeref, or a 0-arg fn."
+  "Caller-managed Datalevin KV connection. It can be a KV object, an IDeref, or a 0-arg fn.
+
+  The caller is responsible for Datalevin/LMDB lifecycle rules: keep exactly one
+  open KV connection per filesystem path per JVM, share it across all caches that
+  use that path, and close it once at application shutdown."
   ::db)
 
 (def dir

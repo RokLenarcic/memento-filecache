@@ -7,10 +7,13 @@
             [memento.filecache :as-alias mf]
             [taoensso.nippy :as nippy])
   (:import (clojure.lang AFn IDeref IFn)
+            (java.io File)
+            (java.lang AutoCloseable)
             (java.security MessageDigest)
             (java.util Base64 Base64$Encoder)
             (java.util.concurrent ConcurrentHashMap CountDownLatch)
-            (java.util.function Supplier)
+            (java.util.concurrent.atomic AtomicBoolean AtomicLong)
+            (java.util.function Function Supplier)
             (memento.base EntryMeta ICache Segment)))
 
 (def ^:private sha-256
@@ -46,15 +49,65 @@
     dir :dir
     :else (throw (ex-info "Missing configuration key: filecache db or dir" {:keys [::mf/db ::mf/dir]}))))
 
+(deftype SharedDirDb [key dir opts db ^AtomicLong holderCount ^AtomicBoolean closing?])
+
+(def ^:private dir-db-registry
+  (ConcurrentHashMap.))
+
+(defn- dir-key
+  [dir]
+  (if (boolean (re-find #"^[A-Za-z][A-Za-z0-9+.-]*://" dir))
+    dir
+    (.getCanonicalPath (File. ^String dir))))
+
+(defn- new-shared-dir-db
+  [key dir opts]
+  (->SharedDirDb key dir opts (d/open-kv dir opts) (AtomicLong. 0) (AtomicBoolean. false)))
+
+(defn- release-shared-dir-db!
+  [^SharedDirDb shared]
+  (locking shared
+    (let [holder-count (.decrementAndGet ^AtomicLong (.-holderCount shared))]
+      (when (neg? holder-count)
+        (throw (ex-info "Filecache Datalevin KV holder count went negative" {:dir (.-dir shared)})))
+      (when (zero? holder-count)
+        (.set ^AtomicBoolean (.-closing? shared) true)
+        (try
+          (d/close-kv (.-db shared))
+          (finally
+            (.remove ^ConcurrentHashMap dir-db-registry (.-key shared) shared)))))))
+
+(defn- acquire-shared-dir-db!
+  [dir opts]
+  (let [acq #(.computeIfAbsent ^ConcurrentHashMap dir-db-registry
+                               (dir-key dir)
+                               (reify Function
+                                 (apply [_ k]
+                                   (new-shared-dir-db k dir opts))))]
+    (some (fn [^SharedDirDb shared]
+            (locking shared
+              (when (not= opts (.-opts shared))
+                (throw (ex-info "Conflicting Datalevin KV options for filecache dir"
+                                {:dir dir
+                                 :existing-dir (.-dir shared)
+                                 :existing-opts (.-opts shared)
+                                 :opts opts})))
+              (when (not (.get ^AtomicBoolean (.-closing? shared)))
+                (.incrementAndGet ^AtomicLong (.-holderCount shared))
+                {:db (.-db shared)
+                 :close-fn #(release-shared-dir-db! shared)})))
+          (repeatedly acq))))
+
 (defn- conf-db
   [{::mf/keys [db dir opts] :as conf}]
   (case (db-source conf)
-    :db (cond
-          (instance? IDeref db) #(deref db)
-          (ifn? db) db
-          :else (constantly db))
-    :dir (let [opened (delay (d/open-kv dir opts))]
-           #(deref opened))))
+    :db {:db-fn (cond
+                  (instance? IDeref db) #(deref db)
+                  (ifn? db) db
+                  :else (constantly db))}
+    :dir (let [{:keys [db close-fn]} (acquire-shared-dir-db! dir opts)]
+           {:db-fn (constantly db)
+            :close-fn close-fn})))
 
 (defn- assert-supported-conf
   [conf]
@@ -72,6 +125,11 @@
 (def ^:private not-delivered (Object.))
 (def ^:private tracking-fpp 0.03)
 (def ^:private sweep-batch-size 5000)
+
+(defn- assert-open!
+  [^AtomicBoolean closed?]
+  (when (.get closed?)
+    (throw (ex-info "Filecache is closed" {}))))
 
 (defn- encode-value
   [v]
@@ -161,16 +219,24 @@
   []
   (LoadPromise. (CountDownLatch. 1) nil nil))
 
-(defrecord FileCache [conf ^IFn db-fn dbi-name ^IFn cache-key-fn ^IFn ret-fn ^IFn ret-ex-fn loads pending tracking]
+(defrecord FileCache [conf ^IFn db-fn dbi-name ^IFn cache-key-fn ^IFn ret-fn ^IFn ret-ex-fn loads pending tracking close-fn ^AtomicBoolean closed?]
   IDeref
   (deref [this]
     (some-> @pending deref)
     this)
 
+  AutoCloseable
+  (close [this]
+    (when (.compareAndSet closed? false true)
+      @this
+      (when close-fn
+        (close-fn))))
+
   ICache
   (conf [_] conf)
 
   (cached [_ segment args]
+    (assert-open! closed?)
     (let [k (entry-key segment args cache-key-fn)
           load-key (b64url k)
           p (load-promise)]
@@ -210,6 +276,7 @@
             (release-load! p))))))
 
   (ifCached [_ segment args]
+    (assert-open! closed?)
     (let [k (entry-key segment args cache-key-fn)
           load-key (b64url k)
           loaded (if-let [p (.get ^ConcurrentHashMap loads load-key)]
@@ -226,23 +293,28 @@
           b/absent))))
 
   (invalidate [this _segment]
+    (assert-open! closed?)
     (throw (ex-info "Segment invalidation is not supported by memento-filecache" {})))
 
   (invalidate [this segment args]
+    (assert-open! closed?)
     (let [k (entry-key segment args cache-key-fn)]
       @this
       (d/transact-kv (db-fn) [[:del dbi-name k :bytes]])
       this))
 
   (invalidateAll [this]
+    (assert-open! closed?)
     @this
     (d/clear-dbi (db-fn) dbi-name)
     this)
 
   (invalidateIds [_ _ids]
+    (assert-open! closed?)
     (throw (ex-info "Tag invalidation is not supported by memento-filecache" {})))
 
   (addEntries [this segment args-to-vals]
+    (assert-open! closed?)
     (doseq [[args val] args-to-vals
             :when (not (no-cache-result? val))]
       (let [k (entry-key segment (seq args) cache-key-fn)
@@ -259,21 +331,23 @@
     this)
 
   (asMap [this]
+    (assert-open! closed?)
     @this
     (into {}
           (map (fn [[k v]] [(b64url k) (decode-value v)]))
           (d/get-range (db-fn) dbi-name [:all] :bytes :bytes false)))
 
   (asMap [_ _segment]
+    (assert-open! closed?)
     (throw (ex-info "Segment as-map is not supported by memento-filecache" {}))))
 
 (defmethod b/new-cache ::mf/cache [conf]
   (assert-supported-conf conf)
-  (let [db-fn (conf-db conf)
+  (let [{:keys [db-fn close-fn]} (conf-db conf)
         db (db-fn)
         dbi-name (::mf/dbi conf "memento-filecache")]
     (d/open-dbi db dbi-name {:key-size 33})
-    (->FileCache conf db-fn dbi-name (mc/key-fn conf) (mc/ret-fn conf) (mc/ret-ex-fn conf) (ConcurrentHashMap.) (atom nil) (atom nil))))
+    (->FileCache conf db-fn dbi-name (mc/key-fn conf) (mc/ret-fn conf) (mc/ret-ex-fn conf) (ConcurrentHashMap.) (atom nil) (atom nil) close-fn (AtomicBoolean. false))))
 
 (defn- assert-filecache
   [cache]
@@ -290,6 +364,7 @@
   [cache]
   (let [{:keys [db-fn dbi-name tracking] :as cache} (assert-filecache cache)
         db (db-fn)]
+    (assert-open! (:closed? cache))
     @cache
     (let [expected (tracking-expected-entries db dbi-name)]
       (reset! tracking (bloom/create expected tracking-fpp)))
@@ -319,6 +394,7 @@
   [cache]
   (let [{:keys [db-fn dbi-name pending tracking] :as cache} (assert-filecache cache)
         tracker @tracking]
+    (assert-open! (:closed? cache))
     (when-not tracker
       (throw (ex-info "Filecache tracking is not active" {})))
     @cache

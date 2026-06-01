@@ -27,7 +27,33 @@ This implementation is intentionally narrow:
            mf/dir "/var/cache/my-app/memento"}))
 ```
 
+Caches created with `mf/dir` share one Datalevin KV connection per canonical
+filesystem path in the JVM. If the same path is requested with different
+`mf/opts`, cache creation throws. Filecache instances are `AutoCloseable`; close
+them with `with-open` or `.close` when they are no longer used. The last open
+cache for an `mf/dir` path closes the shared Datalevin KV connection.
+
 You can also pass a caller-managed Datalevin KV connection with `mf/db`.
+
+```clojure
+(ns example
+  (:require [datalevin.core :as d]
+            [memento.config :as mc]
+            [memento.filecache :as mf]))
+
+(defonce filecache-db
+  (d/open-kv "/var/cache/my-app/memento" {:max-dbs 2}))
+
+(def cache-conf
+  {mc/type mf/cache
+   mf/db filecache-db})
+```
+
+When using `mf/db`, the caller owns the Datalevin/LMDB lifecycle. LMDB should not
+open the same filesystem path multiple times in one JVM. Keep one shared KV
+connection per path, reuse it for all caches that point at that path, and close it
+once during application shutdown. Closing a filecache instance does not close a
+caller-managed `mf/db` connection.
 
 ## Tracking And Sweep
 

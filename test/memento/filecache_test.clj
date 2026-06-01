@@ -8,6 +8,7 @@
             [memento.filecache :as mf]
             [memento.filecache.cache :as filecache-cache])
   (:import (clojure.lang ExceptionInfo)
+           (java.lang AutoCloseable)
            (java.nio.file Files)
            (java.nio.file.attribute FileAttribute)))
 
@@ -66,8 +67,97 @@
       (is (= 2 (f 1)))
       (is (= 2 (b/if-cached cache (.segment f) (seq [1]))))
       (finally
-        (d/close-kv ((:db-fn cache)))
+        (.close ^AutoCloseable cache)
         (delete-dir! dir)))))
+
+(deftest dir-source-shares-datalevin-db-per-dir
+  (let [dir (str (Files/createTempDirectory "memento-filecache-shared-dir" (make-array FileAttribute 0)))
+        opened (atom [])]
+    (try
+      (with-redefs [d/open-kv (fn [dir opts]
+                                (let [db {:dir dir :opts opts :id (random-uuid)}]
+                                  (swap! opened conj db)
+                                  db))
+                    d/open-dbi (fn [& _])
+                    d/close-kv (fn [& _])]
+        (let [cache1 (m/create {mc/type mf/cache
+                                mf/dir dir
+                                mf/opts {:max-dbs 2}})
+              cache2 (m/create {mc/type mf/cache
+                                mf/dir dir
+                                mf/opts {:max-dbs 2}})]
+          (try
+            (is (= {:open-count 1
+                    :same-db? true}
+                   {:open-count (count @opened)
+                    :same-db? (identical? ((:db-fn cache1)) ((:db-fn cache2)))}))
+            (finally
+              (.close ^AutoCloseable cache1)
+              (.close ^AutoCloseable cache2)))))
+      (finally
+        (delete-dir! dir)))))
+
+(deftest dir-source-closes-shared-db-after-last-cache-closes
+  (let [dir (str (Files/createTempDirectory "memento-filecache-close-dir" (make-array FileAttribute 0)))
+        opened (atom [])
+        closed (atom [])]
+    (try
+      (with-redefs [d/open-kv (fn [dir opts]
+                                (let [db {:dir dir :opts opts :id (random-uuid)}]
+                                  (swap! opened conj db)
+                                  db))
+                    d/open-dbi (fn [& _])
+                    d/close-kv (fn [db] (swap! closed conj db))]
+        (let [cache1 (m/create {mc/type mf/cache
+                                mf/dir dir
+                                mf/opts {:max-dbs 2}})
+              cache2 (m/create {mc/type mf/cache
+                                mf/dir dir
+                                mf/opts {:max-dbs 2}})]
+          (.close ^AutoCloseable cache1)
+          (.close ^AutoCloseable cache1)
+          (is (= {:open-count 1
+                  :closed []}
+                 {:open-count (count @opened)
+                  :closed @closed}))
+          (.close ^AutoCloseable cache2)
+          (.close ^AutoCloseable cache2)
+          (is (= {:open-count 1
+                  :closed @opened}
+                 {:open-count (count @opened)
+                  :closed @closed}))))
+      (finally
+        (delete-dir! dir)))))
+
+(deftest dir-source-rejects-conflicting-opts-for-same-dir
+  (let [dir (str (Files/createTempDirectory "memento-filecache-conflict-dir" (make-array FileAttribute 0)))
+        closed (atom [])]
+    (try
+      (with-redefs [d/open-kv (fn [dir opts] {:dir dir :opts opts})
+                    d/open-dbi (fn [& _])
+                    d/close-kv (fn [db] (swap! closed conj db))]
+        (let [cache (m/create {mc/type mf/cache
+                               mf/dir dir
+                               mf/opts {:max-dbs 2}})]
+          (try
+            (is (thrown-with-msg? ExceptionInfo
+                                  #"Conflicting Datalevin KV options"
+                                  (m/create {mc/type mf/cache
+                                             mf/dir dir
+                                             mf/opts {:max-dbs 3}})))
+            (finally
+              (.close ^AutoCloseable cache))))
+        (is (= [{:dir dir :opts {:max-dbs 2}}] @closed)))
+      (finally
+        (delete-dir! dir)))))
+
+(deftest close-rejects-further-cache-operations
+  (let [f (m/memo inc (conf))
+        cache (m/active-cache f)]
+    (is (= 2 (f 1)))
+    (.close ^AutoCloseable cache)
+    (is (thrown-with-msg? ExceptionInfo #"Filecache is closed" (f 1)))
+    (is (thrown-with-msg? ExceptionInfo #"Filecache is closed" (b/if-cached cache (.segment f) (seq [1]))))))
 
 (deftest caches-values-and-invalidates-by-key
   (let [cnt (atom 0)
