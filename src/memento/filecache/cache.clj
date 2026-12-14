@@ -3,43 +3,17 @@
   (:require [datalevin.core :as d]
             [memento.base :as b]
             [memento.config :as mc]
-            [memento.filecache.bloom :as bloom]
             [memento.filecache :as-alias mf]
-            [taoensso.nippy :as nippy])
-  (:import (clojure.lang AFn IDeref IFn)
-            (java.io File)
-            (java.lang AutoCloseable)
-            (java.security MessageDigest)
-            (java.util Base64 Base64$Encoder)
-            (java.util.concurrent ConcurrentHashMap CountDownLatch)
-            (java.util.concurrent.atomic AtomicBoolean AtomicLong)
-            (java.util.function Function Supplier)
-            (memento.base EntryMeta ICache Segment)))
-
-(def ^:private sha-256
-  (ThreadLocal/withInitial
-   (reify Supplier
-     (get [_]
-       (MessageDigest/getInstance "SHA-256")))))
-
-(def ^:private b64url-encoder
-  (.withoutPadding (Base64/getUrlEncoder)))
-
-(defn- digest
-  ^bytes [v]
-  (.digest ^MessageDigest (.get ^ThreadLocal sha-256) (nippy/fast-freeze v)))
-
-(defn- b64url
-  [^bytes bytes]
-  (.encodeToString ^Base64$Encoder b64url-encoder bytes))
-
-(defn- entry-key
-  ^bytes [^Segment segment args cache-key-fn]
-  (let [args-key (.invoke (.getKeyFn segment) args)
-        args-key (if cache-key-fn (.invoke ^IFn cache-key-fn args-key) args-key)
-        segment-id (.getId segment)
-        segment-id (if (ifn? segment-id) (str segment-id) segment-id)]
-    (digest [segment-id args-key])))
+            [memento.filecache.bloom :as bloom]
+            [memento.filecache.encoding :as enc])
+  (:import (clojure.lang AFn IDeref IFn RestFn)
+           (java.io File)
+           (java.lang AutoCloseable)
+           (java.util Set)
+           (java.util.concurrent ConcurrentHashMap CountDownLatch)
+           (java.util.concurrent.atomic AtomicBoolean AtomicLong)
+           (java.util.function Function)
+           (memento.base EntryMeta ICache Segment)))
 
 (defn- db-source
   [{::mf/keys [db dir]}]
@@ -64,6 +38,14 @@
   [key dir opts]
   (->SharedDirDb key dir opts (d/open-kv dir opts) (AtomicLong. 0) (AtomicBoolean. false)))
 
+(defn- close-shared-dir-db!
+  [^SharedDirDb shared]
+  (.set ^AtomicBoolean (.-closing? shared) true)
+  (try
+    (d/close-kv (.-db shared))
+    (finally
+      (.remove ^ConcurrentHashMap dir-db-registry (.-key shared) shared))))
+
 (defn- release-shared-dir-db!
   [^SharedDirDb shared]
   (locking shared
@@ -71,11 +53,7 @@
       (when (neg? holder-count)
         (throw (ex-info "Filecache Datalevin KV holder count went negative" {:dir (.-dir shared)})))
       (when (zero? holder-count)
-        (.set ^AtomicBoolean (.-closing? shared) true)
-        (try
-          (d/close-kv (.-db shared))
-          (finally
-            (.remove ^ConcurrentHashMap dir-db-registry (.-key shared) shared)))))))
+        (close-shared-dir-db! shared)))))
 
 (defn- acquire-shared-dir-db!
   [dir opts]
@@ -121,7 +99,6 @@
   [result]
   (and (instance? EntryMeta result) (.isNoCache ^EntryMeta result)))
 
-(def ^:private nil-value ::nil-value)
 (def ^:private not-delivered (Object.))
 (def ^:private tracking-fpp 0.03)
 (def ^:private sweep-batch-size 5000)
@@ -131,41 +108,132 @@
   (when (.get closed?)
     (throw (ex-info "Filecache is closed" {}))))
 
-(defn- encode-value
-  [v]
-  (nippy/freeze (if (nil? v) nil-value v)))
+(defn- invoke-fn
+  [^IFn f args]
+  (if (instance? RestFn f)
+    (.applyTo ^RestFn f args)
+    (AFn/applyToHelper f args)))
 
-(defn- decode-value
-  [bytes]
-  (let [v (nippy/thaw bytes)]
-    (when-not (= nil-value v)
-      v)))
+(defn- transform-result
+  [^IFn ret-fn args result]
+  (if (instance? EntryMeta result)
+    (let [^EntryMeta original result]
+      (EntryMeta/merge original (.invoke ret-fn args (.getV original))))
+    (.invoke ret-fn args result)))
+
+(defn- transform-exception
+  [^IFn ret-ex-fn args ^Throwable t]
+  (if-not ret-ex-fn
+    t
+    (try
+      (or (.invoke ret-ex-fn args t) t)
+      (catch Throwable transform-failure
+        (when-not (identical? transform-failure t)
+          (.addSuppressed transform-failure t))
+        transform-failure))))
 
 (defn- track-key!
   [tracking ^bytes digest]
   (when-let [tracker @tracking]
     (bloom/put! tracker digest)))
 
+(defn- run-finally!
+  [finally-fn]
+  (when finally-fn
+    (finally-fn)))
+
+(defn- await-write-outcome
+  [write-future]
+  (try
+    {:ok @write-future}
+    (catch Throwable t
+      {:error t})))
+
+(defn- complete-async-write!
+  [^Set pending done write-future finally-fn]
+  (let [outcome (await-write-outcome write-future)]
+    (let [final-outcome (try
+                          (run-finally! finally-fn)
+                          outcome
+                          (catch Throwable t
+                            (if-let [^Throwable error (:error outcome)]
+                              (do
+                                (when-not (identical? error t)
+                                  (.addSuppressed error t))
+                                outcome)
+                              {:error t})))]
+      (deliver done final-outcome)
+      (when-not (:error final-outcome)
+        (.remove pending done)))))
+
+(defn- submit-kv-async!
+  [db ops finally-fn]
+  (try
+    (d/transact-kv-async db ops)
+    (catch Throwable t
+      (run-finally! finally-fn)
+      (throw t))))
+
 (defn- put-async!
-  ([pending db ops]
-   (put-async! pending db ops nil))
-  ([pending db ops finally-fn]
-   (let [write-future (d/transact-kv-async db ops)
-         tracked-future (if finally-fn
-                          (future
-                            (try
-                              @write-future
-                              (finally
-                                (finally-fn))))
-                          write-future)]
-     (reset! pending tracked-future)
-     tracked-future)))
+  [^Set pending db ops finally-fn]
+  (let [done (promise)
+        _ (.add pending done)
+        write-future (try
+                       (submit-kv-async! db ops finally-fn)
+                       (catch Throwable t
+                         (deliver done {:error t})
+                         (throw t)))]
+    (try
+      (future (complete-async-write! pending done write-future finally-fn))
+      (catch Throwable t
+        (deliver done {:error t})
+        (.remove pending done)
+        (run-finally! finally-fn)
+        (throw t)))
+    done))
+
+(defn- record-error!
+  [first-error ^Throwable error]
+  (if-let [^Throwable existing @first-error]
+    (when-not (identical? existing error)
+      (.addSuppressed existing error))
+    (vreset! first-error error)))
+
+(defn- await-pending!
+  [^Set pending]
+  (let [first-error (volatile! nil)]
+    (loop []
+      (when-let [writes (seq (vec pending))]
+        (doseq [done writes]
+          (when-let [error (:error @done)]
+            (record-error! first-error error))
+          (.remove pending done))
+        (recur)))
+    (when-let [^Throwable t @first-error]
+      (throw t))))
 
 (defn- remove-load!
   [loads load-key load]
   (.remove ^ConcurrentHashMap loads load-key load))
 
 (deftype AltResult [value])
+
+(defn- unwrap-awaited
+  [result]
+  (if-not (instance? AltResult result)
+    result
+    (let [value (.-value ^AltResult result)]
+      (if (instance? Throwable value)
+        (throw value)
+        value))))
+
+(defn- unwrap-delivered
+  [result]
+  (cond
+    (nil? result) not-delivered
+    (not (instance? AltResult result)) result
+    :else (let [value (.-value ^AltResult result)]
+            (if (instance? Throwable value) not-delivered value))))
 
 (defprotocol LoadPromiseOps
   (owner-thread! [p])
@@ -187,24 +255,12 @@
     (when (identical? owner (Thread/currentThread))
       (throw (StackOverflowError. (str "Recursive load on key: " load-key))))
     (.await latch)
-    (if (instance? AltResult result)
-      (let [value (.-value ^AltResult result)]
-        (if (instance? Throwable value)
-          (throw value)
-          value))
-      result))
+    (unwrap-awaited result))
   (value-if-delivered [_]
-    (if (some? result)
-      (if (instance? AltResult result)
-        (let [value (.-value ^AltResult result)]
-          (if (instance? Throwable value)
-            not-delivered
-            value))
-        result)
-      not-delivered))
+    (unwrap-delivered result))
   (deliver-load! [_ v]
     (set! result (if (nil? v) (AltResult. nil) v)))
-  (deliver-exception! [this t]
+  (deliver-exception! [_ t]
     (set! result (AltResult. t)))
   (delivered? [_]
     (some? result))
@@ -219,66 +275,81 @@
   []
   (LoadPromise. (CountDownLatch. 1) nil nil))
 
-(defrecord FileCache [conf ^IFn db-fn dbi-name ^IFn cache-key-fn ^IFn ret-fn ^IFn ret-ex-fn loads pending tracking close-fn ^AtomicBoolean closed?]
+(defn- compute-entry!
+  [segment args ret-fn ret-ex-fn]
+  (try
+    (let [raw (invoke-fn (.getF ^Segment segment) args)]
+      (if ret-fn (transform-result ret-fn args raw) raw))
+    (catch Throwable t
+      (throw (transform-exception ret-ex-fn args t)))))
+
+(defn- store-computed-entry!
+  [{:keys [db-fn dbi-name loads pending]} {:keys [k load-key p]} result]
+  (if (no-cache-result? result)
+    (do
+      (remove-load! loads load-key p)
+      (deliver-load! p result)
+      result)
+    (let [unwrapped (EntryMeta/unwrap result)
+          encoded (enc/encode-value unwrapped)
+          db (db-fn)]
+      (put-async! pending
+                  db
+                  [[:put dbi-name k encoded :bytes :bytes]]
+                  #(remove-load! loads load-key p))
+      (deliver-load! p unwrapped)
+      unwrapped)))
+
+(defn- load-entry!
+  [{:keys [db-fn dbi-name ret-fn ret-ex-fn loads tracking] :as cache} segment args {:keys [k load-key p] :as ctx}]
+  (try
+    (owner-thread! p)
+    (track-key! tracking k)
+    (if-let [stored (d/get-value (db-fn) dbi-name k :bytes :bytes)]
+      (let [ret (enc/decode-value stored)]
+        (deliver-load! p ret)
+        (remove-load! loads load-key p)
+        ret)
+      (store-computed-entry! cache ctx (compute-entry! segment args ret-fn ret-ex-fn)))
+    (catch Throwable t
+      (when-not (delivered? p)
+        (deliver-exception! p t))
+      (remove-load! loads load-key p)
+      (throw t))
+    (finally
+      (release-load! p))))
+
+(defrecord FileCache [conf ^IFn db-fn dbi-name ^IFn cache-key-fn eb-opts ^IFn ret-fn ^IFn ret-ex-fn loads pending tracking close-fn ^AtomicBoolean closed?]
   IDeref
   (deref [this]
-    (some-> @pending deref)
+    (await-pending! pending)
     this)
 
   AutoCloseable
   (close [this]
     (when (.compareAndSet closed? false true)
-      @this
-      (when close-fn
-        (close-fn))))
+      (try
+        @this
+        (finally
+          (when close-fn
+            (close-fn))))))
 
   ICache
   (conf [_] conf)
 
-  (cached [_ segment args]
+  (cached [this segment args]
     (assert-open! closed?)
-    (let [k (entry-key segment args cache-key-fn)
-          load-key (b64url k)
+    (let [k (enc/entry-key segment args cache-key-fn eb-opts)
+          load-key (enc/b64url k)
           p (load-promise)]
       (if-let [prev (.putIfAbsent ^ConcurrentHashMap loads load-key p)]
         (await-load! prev load-key)
-        (try
-          (owner-thread! p)
-          (track-key! tracking k)
-          (if-let [stored (d/get-value (db-fn) dbi-name k :bytes :bytes)]
-            (let [ret (decode-value stored)]
-              (deliver-load! p ret)
-              (remove-load! loads load-key p)
-              ret)
-            (let [result (try
-                           (let [raw (AFn/applyToHelper (.getF ^Segment segment) args)]
-                             (if ret-fn (.invoke ret-fn args raw) raw))
-                           (catch Throwable t
-                             (let [wrapped (if ret-ex-fn (.invoke ret-ex-fn args t) t)]
-                               (deliver-exception! p wrapped)
-                               (remove-load! loads load-key p)
-                               (throw wrapped))))
-                  unwrapped (EntryMeta/unwrap result)]
-              (deliver-load! p unwrapped)
-              (if (no-cache-result? result)
-                (remove-load! loads load-key p)
-                (put-async! pending
-                            (db-fn)
-                            [[:put dbi-name k (encode-value unwrapped) :bytes :bytes]]
-                             #(remove-load! loads load-key p)))
-              unwrapped))
-          (catch Throwable t
-            (when-not (delivered? p)
-              (deliver-exception! p t)
-              (remove-load! loads load-key p))
-            (throw t))
-          (finally
-            (release-load! p))))))
+        (load-entry! this segment args {:k k :load-key load-key :p p}))))
 
   (ifCached [_ segment args]
     (assert-open! closed?)
-    (let [k (entry-key segment args cache-key-fn)
-          load-key (b64url k)
+    (let [k (enc/entry-key segment args cache-key-fn eb-opts)
+          load-key (enc/b64url k)
           loaded (if-let [p (.get ^ConcurrentHashMap loads load-key)]
                    (value-if-delivered p)
                    not-delivered)]
@@ -289,16 +360,16 @@
         (if-let [stored (d/get-value (db-fn) dbi-name k :bytes :bytes)]
           (do
             (track-key! tracking k)
-            (decode-value stored))
+            (enc/decode-value stored))
           b/absent))))
 
-  (invalidate [this _segment]
+  (invalidate [_ _segment]
     (assert-open! closed?)
     (throw (ex-info "Segment invalidation is not supported by memento-filecache" {})))
 
   (invalidate [this segment args]
     (assert-open! closed?)
-    (let [k (entry-key segment args cache-key-fn)]
+    (let [k (enc/entry-key segment args cache-key-fn eb-opts)]
       @this
       (d/transact-kv (db-fn) [[:del dbi-name k :bytes]])
       this))
@@ -309,32 +380,40 @@
     (d/clear-dbi (db-fn) dbi-name)
     this)
 
-  (invalidateIds [_ _ids]
-    (assert-open! closed?)
-    (throw (ex-info "Tag invalidation is not supported by memento-filecache" {})))
-
   (addEntries [this segment args-to-vals]
     (assert-open! closed?)
-    (doseq [[args val] args-to-vals
-            :when (not (no-cache-result? val))]
-      (let [k (entry-key segment (seq args) cache-key-fn)
-            load-key (b64url k)
-            unwrapped (EntryMeta/unwrap val)
-            p (load-promise)]
-        (deliver-load! p unwrapped)
-        (release-load! p)
-        (.put ^ConcurrentHashMap loads load-key p)
-        (put-async! pending
-                    (db-fn)
-                    [[:put dbi-name k (encode-value unwrapped) :bytes :bytes]]
-                    #(remove-load! loads load-key p))))
-    this)
+    (let [entries (into []
+                        (keep (fn [[args val]]
+                                (when-not (no-cache-result? val)
+                                  (let [k (enc/entry-key segment args cache-key-fn eb-opts)
+                                        unwrapped (EntryMeta/unwrap val)]
+                                    {:k k
+                                     :load-key (enc/b64url k)
+                                     :unwrapped unwrapped
+                                     :encoded (enc/encode-value unwrapped)}))))
+                        args-to-vals)]
+      (when (seq entries)
+        (let [db (db-fn)
+              promises (mapv (fn [{:keys [load-key unwrapped]}]
+                               (let [p (load-promise)]
+                                 (deliver-load! p unwrapped)
+                                 (release-load! p)
+                                 (.put ^ConcurrentHashMap loads load-key p)
+                                 [load-key p]))
+                             entries)
+              ops (mapv (fn [{:keys [k encoded]}]
+                          [:put dbi-name k encoded :bytes :bytes])
+                        entries)
+              cleanup #(doseq [[load-key p] promises]
+                         (remove-load! loads load-key p))]
+          (put-async! pending db ops cleanup)))
+      this))
 
   (asMap [this]
     (assert-open! closed?)
     @this
     (into {}
-          (map (fn [[k v]] [(b64url k) (decode-value v)]))
+          (map (fn [[k v]] [(enc/b64url k) (enc/decode-value v)]))
           (d/get-range (db-fn) dbi-name [:all] :bytes :bytes false)))
 
   (asMap [_ _segment]
@@ -343,11 +422,18 @@
 
 (defmethod b/new-cache ::mf/cache [conf]
   (assert-supported-conf conf)
-  (let [{:keys [db-fn close-fn]} (conf-db conf)
-        db (db-fn)
-        dbi-name (::mf/dbi conf "memento-filecache")]
-    (d/open-dbi db dbi-name {:key-size 33})
-    (->FileCache conf db-fn dbi-name (mc/key-fn conf) (mc/ret-fn conf) (mc/ret-ex-fn conf) (ConcurrentHashMap.) (atom nil) (atom nil) close-fn (AtomicBoolean. false))))
+  (let [numbers (enc/conf-numbers conf)
+        eb-opts (enc/eb-options numbers)
+        dbi-name (enc/resolve-dbi-name conf numbers)
+        {:keys [db-fn close-fn]} (conf-db conf)]
+    (try
+      (d/open-dbi (db-fn) dbi-name {:key-size 33})
+      (catch Throwable t
+        (when close-fn
+          (close-fn))
+        (throw t)))
+    (->FileCache conf db-fn dbi-name (mc/key-fn conf) eb-opts (mc/ret-fn conf) (mc/ret-ex-fn conf)
+                 (ConcurrentHashMap.) (ConcurrentHashMap/newKeySet) (atom nil) close-fn (AtomicBoolean. false))))
 
 (defn- assert-filecache
   [cache]
@@ -392,7 +478,7 @@
 
 (defn sweep-untracked!
   [cache]
-  (let [{:keys [db-fn dbi-name pending tracking] :as cache} (assert-filecache cache)
+  (let [{:keys [db-fn dbi-name tracking] :as cache} (assert-filecache cache)
         tracker @tracking]
     (assert-open! (:closed? cache))
     (when-not tracker

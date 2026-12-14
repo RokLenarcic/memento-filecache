@@ -425,11 +425,10 @@
   (is (thrown-with-msg? ExceptionInfo #"Expected memento.filecache cache" (mf/start-tracking! b/no-cache)))
   (is (thrown-with-msg? ExceptionInfo #"Expected memento.filecache cache" (mf/sweep-untracked! b/no-cache))))
 
-(deftest rejects-segment-and-tag-operations
+(deftest rejects-segment-operations
   (let [f (m/memo inc (conf))]
     (is (= 2 (f 1)))
     (is (thrown-with-msg? ExceptionInfo #"Segment invalidation" (m/memo-clear! f)))
-    (is (thrown-with-msg? ExceptionInfo #"Tag invalidation" (b/invalidate-ids (m/active-cache f) [[:tag 1]])))
     (is (thrown-with-msg? ExceptionInfo #"Segment as-map" (m/as-map f)))))
 
 (deftest invalidate-all-is-supported
@@ -438,16 +437,254 @@
     (m/memo-clear-cache! (m/active-cache f))
     (is (= b/absent (b/if-cached (m/active-cache f) (.segment f) (seq [1]))))))
 
-(deftest ignores-tag-ids-on-values
+(deftest ignores-sec-ids-on-values
   (let [cnt (atom 0)
         f (m/memo (fn [x]
                     (swap! cnt inc)
-                    (m/with-tag-id x :tag x))
-                  [:tag]
+                    (m/with-sec-id x [:tag x]))
                   (conf))]
-    (is (= 1 (f 1)))
-    (is (= 1 (f 1)))
-    (is (= 1 @cnt))
-    (is (thrown-with-msg? ExceptionInfo #"Tag invalidation" (m/memo-clear-tag! :tag 1)))
-    (is (= 1 (f 1)))
-    (is (= 1 @cnt))))
+    (is (= {:first 1
+            :cached 1
+            :calls 1}
+           {:first (f 1)
+            :cached (f 1)
+            :calls @cnt}))
+    (m/memo-clear-sec-id! [:tag 1])
+    (is (= {:after-clear 1
+            :calls 1}
+           {:after-clear (f 1)
+            :calls @cnt}))))
+
+(deftest canonical-keys-match-equivalent-arguments
+  (let [cnt (atom 0)
+        f (m/memo (fn [x] (swap! cnt inc) x) (conf))
+        map-first (f (array-map :a 1 :b 2))
+        map-reordered (f (array-map :b 2 :a 1))
+        vec-first (f [1 2])
+        list-hit (f '(1 2))
+        meta-hit (f (with-meta [1 2] {:k :v}))
+        num-first (f 1)
+        num-double (f 1.0)
+        num-decimal (f 1M)]
+    (is (= {:map-first {:a 1 :b 2}
+            :map-reordered {:a 1 :b 2}
+            :vec-first [1 2]
+            :list-hit [1 2]
+            :meta-hit [1 2]
+            :num-first 1
+            :num-double 1
+            :num-decimal 1
+            :calls 3}
+           {:map-first map-first
+            :map-reordered map-reordered
+            :vec-first vec-first
+            :list-hit list-hit
+            :meta-hit meta-hit
+            :num-first num-first
+            :num-double num-double
+            :num-decimal num-decimal
+            :calls @cnt}))
+    (m/memo-clear! f 1.00M)
+    (is (= b/absent (b/if-cached (m/active-cache f) (.segment f) (seq [1]))))))
+
+(deftest numbers-policies-are-isolated-in-separate-dbis
+  (let [cnt-val (atom 0)
+        cnt-clj (atom 0)
+        cnt-strict (atom 0)
+        f-val (m/memo (fn [x] (swap! cnt-val inc) [:val x])
+                      {mc/id :shared}
+                      (conf mf/dbi "nums" mf/numbers :value))
+        f-clj (m/memo (fn [x] (swap! cnt-clj inc) [:clj x])
+                      {mc/id :shared}
+                      (conf mf/dbi "nums" mf/numbers :clojure))
+        f-strict (m/memo (fn [x] (swap! cnt-strict inc) [:strict x])
+                         {mc/id :shared}
+                         (conf mf/dbi "nums" mf/numbers :strict))]
+    (is (= {:val [[:val 1] [:val 1]]
+            :val-calls 1
+            :clj [[:clj 1] [:clj 1.0]]
+            :clj-calls 2
+            :strict [[:strict 1] [:strict 1]]
+            :strict-calls 2}
+           {:val [(f-val 1) (f-val 1.0)]
+            :val-calls @cnt-val
+            :clj [(f-clj 1) (f-clj 1.0)]
+            :clj-calls @cnt-clj
+            :strict [(f-strict (int 1)) (f-strict (long 1))]
+            :strict-calls @cnt-strict}))
+    (m/memo-clear-cache! (m/active-cache f-val))
+    (is (= {:val b/absent
+            :clj [:clj 1]
+            :strict [:strict 1]}
+           {:val (b/if-cached (m/active-cache f-val) (.segment f-val) (seq [1]))
+            :clj (b/if-cached (m/active-cache f-clj) (.segment f-clj) (seq [1]))
+            :strict (b/if-cached (m/active-cache f-strict) (.segment f-strict) (seq [(long 1)]))}))))
+
+(deftest rejects-invalid-numbers-policy
+  (is (thrown-with-msg? ExceptionInfo #"unknown numbers policy"
+                        (m/create (conf mf/numbers :bogus)))))
+
+(deftest variadic-rest-fn-supports-more-than-twenty-args
+  (let [cnt (atom 0)
+        f (m/memo (fn [a & more]
+                    (swap! cnt inc)
+                    (apply + a more))
+                  (conf))
+        args (range 1 25)]
+    (is (= {:first 300
+            :cached 300
+            :calls 1}
+           {:first (apply f args)
+            :cached (apply f args)
+            :calls @cnt}))))
+
+(deftest ret-fn-receives-unwrapped-value-and-preserves-do-not-cache
+  (let [cnt (atom 0)
+        f (m/memo (fn [x]
+                    (m/do-not-cache {:n (swap! cnt inc) :x x}))
+                  {}
+                  (conf mc/ret-fn (fn [_ v] (:n v))))]
+    (is (= {:first 1
+            :second 2
+            :stored b/absent}
+           {:first (f :a)
+            :second (f :a)
+            :stored (b/if-cached (m/active-cache f) (.segment f) (seq [:a]))}))))
+
+(deftest ret-ex-fn-nil-preserves-original-and-throwing-attaches-suppressed
+  (let [orig (ex-info "original" {})
+        f-nil (m/memo (fn [] (throw orig))
+                      {}
+                      (conf mc/ret-ex-fn (fn [_ _] nil)))
+        ret-ex-err (ex-info "hook failed" {})
+        f-throw (m/memo (fn [] (throw orig))
+                        {}
+                        (conf mc/ret-ex-fn (fn [_ _] (throw ret-ex-err))))
+        nil-caught (try (f-nil) nil (catch Throwable t t))
+        throw-caught (try (f-throw) nil (catch Throwable t t))]
+    (is (= {:preserved-original true
+            :hook-error true
+            :suppressed [orig]}
+           {:preserved-original (identical? nil-caught orig)
+            :hook-error (identical? throw-caught ret-ex-err)
+            :suppressed (vec (.getSuppressed ^Throwable throw-caught))}))))
+
+(deftest tiered-propagates-do-not-cache
+  (let [local {mc/type mc/caffeine}
+        disk (conf mc/ret-fn (fn [_ v] (:result v)))]
+    (are [cache-conf]
+      (let [calls (atom 0)
+            f (m/memo #(m/do-not-cache {:result (swap! calls inc)}) cache-conf)]
+        (= [1 2 b/absent]
+           [(f) (f) (b/if-cached (m/active-cache f) (.segment f) nil)]))
+      (m/tiered local disk)
+      (m/tiered disk local))))
+
+(deftest large-values-round-trip-through-datalevin
+  (let [large (apply str (repeat 12000 \z))
+        cnt (atom 0)
+        f (m/memo (fn [_] (swap! cnt inc) large) (conf))]
+    (is (= {:first large
+            :cached large
+            :stored large
+            :calls 1}
+           {:first (f :big)
+            :cached (f :big)
+            :stored (b/if-cached (m/active-cache f) (.segment f) (seq [:big]))
+            :calls @cnt}))))
+
+(deftest failed-write-submission-does-not-strand-loads
+  (let [calls (atom 0)
+        f (m/memo (fn [_] (swap! calls inc)) (conf))
+        cache (m/active-cache f)]
+    (with-redefs [d/transact-kv-async (fn [& _] (throw (ex-info "submit failed" {})))]
+      (is (thrown-with-msg? ExceptionInfo #"submit failed" (f :k)))
+      (is (thrown-with-msg? ExceptionInfo #"submit failed" (m/memo-add! f {[:m] 99}))))
+    (is (= {:loads-empty true
+            :k-absent b/absent
+            :m-absent b/absent
+            :retry-val 2
+            :calls 2}
+           {:loads-empty (empty? (:loads cache))
+            :k-absent (b/if-cached cache (.segment f) (seq [:k]))
+            :m-absent (b/if-cached cache (.segment f) (seq [:m]))
+            :retry-val (f :k)
+            :calls @calls}))))
+
+(deftest unfreezable-value-does-not-strand-loads
+  (let [calls (atom 0)
+        f (m/memo (fn [_]
+                    (if (= 1 (swap! calls inc))
+                      (Object.)
+                      :ok))
+                  (conf))
+        cache (m/active-cache f)]
+    (is (thrown? Exception (f :x)))
+    (is (= {:loads-empty true
+            :retry :ok
+            :calls 2}
+           {:loads-empty (empty? (:loads cache))
+            :retry (f :x)
+            :calls @calls}))))
+
+(deftest deref-drains-all-concurrent-pending-writes
+  (let [slow-started (promise)
+        slow-release (promise)
+        slow-done? (atom false)
+        real-transact d/transact-kv-async
+        f (m/memo inc (conf))
+        cache (m/active-cache f)]
+    (with-redefs [d/transact-kv-async
+                  (let [n (atom 0)]
+                    (fn
+                      ([db ops]
+                       (if (= 1 (swap! n inc))
+                         (future
+                           (deliver slow-started true)
+                           @slow-release
+                           (let [res @(real-transact db ops)]
+                             (reset! slow-done? true)
+                             res))
+                         (real-transact db ops)))
+                      ([db dbi ops & more]
+                       (apply real-transact db dbi ops more))))]
+      (is (= 2 (f 1)))
+      @slow-started
+      (is (= 3 (f 2)))
+      (let [flush-fut (future @cache)]
+        (is (= ::still-waiting (deref flush-fut 50 ::still-waiting)))
+        (deliver slow-release true)
+        (is (identical? cache (deref flush-fut 3000 ::timeout)))
+        (is (= {:slow-done true
+                :entry-count 2}
+               {:slow-done @slow-done?
+                :entry-count (count (b/as-map cache))}))))))
+
+(deftest close-releases-shared-dir-db-even-when-async-write-fails
+  (let [dir (str (Files/createTempDirectory "memento-filecache-close-fail" (make-array FileAttribute 0)))
+        started (promise)
+        release (promise)
+        closed (atom 0)]
+    (try
+      (with-redefs [d/open-kv (fn [d opts] {:dir d :opts opts})
+                    d/open-dbi (fn [& _])
+                    d/close-kv (fn [_] (swap! closed inc))
+                    d/get-value (fn [& _] nil)
+                    d/transact-kv-async (fn [& _]
+                                          (future
+                                            (deliver started true)
+                                            @release
+                                            (throw (ex-info "async write boom" {}))))]
+        (let [cache (m/create {mc/type mf/cache
+                               mf/dir dir
+                               mf/opts {:max-dbs 2}})
+              f (m/bind inc {} cache)]
+          (is (= 2 (f 1)))
+          @started
+          (let [close-fut (future (.close ^AutoCloseable cache))]
+            (is (= ::waiting (deref close-fut 50 ::waiting)))
+            (deliver release true)
+            (is (thrown? Exception (deref close-fut 3000 ::timeout))))
+          (is (= 1 @closed))))
+      (finally
+        (delete-dir! dir)))))

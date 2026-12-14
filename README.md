@@ -9,9 +9,9 @@ This implementation is intentionally narrow:
 - invalidation by exact key only
 - optional full cache clear
 - no segment invalidation
-- no tag invalidation
+- no secondary-ID invalidation
 - no TTL, fade, or size eviction
-- no retained original keys, segment IDs, segment indexes, or tag indexes
+- no retained original keys, segment IDs, segment indexes, or secondary-ID indexes
 
 ## Usage
 
@@ -54,6 +54,26 @@ open the same filesystem path multiple times in one JVM. Keep one shared KV
 connection per path, reuse it for all caches that point at that path, and close it
 once during application shutdown. Closing a filecache instance does not close a
 caller-managed `mf/db` connection.
+
+## Keys, Numbers Policy, And Value Encoding
+
+Entry keys are 32-byte SHA-256 digests of the [Equibytes](https://github.com/RokLenarcic/equibytes)
+canonical encoding of the segment ID and projected arguments. Equivalent values
+produce identical digests regardless of map/set insertion order, list vs vector
+representation, or Clojure metadata.
+
+Numeric equivalence is controlled with `mf/numbers`:
+
+- `:value` (default) — transitive numeric `==` via reduced rationals (`1`, `1.0`, and `1M` share a key)
+- `:clojure` — Clojure `=` numeric categories (`1` = `(int 1)` = `1N`, distinct from `1.0`, `1M`, `1/2`)
+- `:strict` — concrete JVM numeric types and `BigDecimal` scale (`(int 1)` ≠ `1`, `1.0M` ≠ `1.00M`)
+
+Each format version and `mf/numbers` policy uses its own Datalevin DBI derived
+from `mf/dbi` (default `"memento-filecache"` -> `"memento-filecache-v2-value"`),
+so clears and sweeps stay isolated per policy.
+
+Values are serialized with Nippy without LZ4/Airlift compression and compressed
+with raw JDK DEFLATE when payloads exceed 2 KB and shrink.
 
 ## Tracking And Sweep
 
